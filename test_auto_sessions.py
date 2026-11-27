@@ -497,3 +497,28 @@ def test_agy_standard_client_also_reuses_actual_process(api, monkeypatch, stream
     assert "turn 2" in second.text
     assert len(processes) == 1
     assert processes[0].turns[1]["message"]["content"] == "Human: two"
+
+
+@pytest.mark.asyncio
+async def test_cache_matches_empty_string_content_when_tool_calls_present():
+    from auto_sessions import AutomaticSessionCache
+
+    manager = SessionManager()
+    cache = AutomaticSessionCache(manager, AsyncMock())
+    tools = [{"type": "function", "function": {"name": "get_number", "parameters": {"type": "object"}}}]
+    first_req = request(tools=tools)
+    sid = await cache.reserve(first_req, {})
+    manager.process_messages(first_req.messages, sid)
+    tool_call = {"id": "call_abc", "type": "function", "function": {"name": "get_number", "arguments": "{}"}}
+    manager.add_assistant_response(sid, Message(role="assistant", content=None, tool_calls=[tool_call]))
+    await cache.finish(sid, True)
+
+    followup = request(
+        [
+            Message(role="user", content="one"),
+            Message(role="assistant", content="", tool_calls=[tool_call]),
+            Message(role="tool", tool_call_id="call_abc", content="42"),
+        ],
+        tools=tools,
+    )
+    assert await cache.reserve(followup, {}) == sid

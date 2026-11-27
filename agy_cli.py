@@ -244,7 +244,11 @@ class AgyCLI:
             streamed = False
             completed = False
             try:
-                turn = prompt if fresh or session_id is None else incremental_prompt or prompt
+                turn = (
+                    prompt
+                    if fresh or session_id is None or incremental_prompt is None
+                    else incremental_prompt
+                )
                 if system_prompt and (fresh or session_id is None):
                     turn = f"System instructions:\n{system_prompt}\n\nUser conversation:\n{turn}"
                 request = {"event": "user", "message": {"content": turn}}
@@ -292,15 +296,24 @@ class AgyCLI:
                 if process.returncode not in (None, 0) or result.get("status") != "SUCCESS":
                     raise RuntimeError(result.get("error") or "Antigravity CLI failed")
                 worker.hook_lines = log_hook_events(worker.hook_log, run_id, worker.hook_lines)
+                usage = result.get("usage")
                 if structured_schema is not None:
                     structured_output = result.get("structured_output")
                     if not isinstance(structured_output, dict):
                         raise RuntimeError("Antigravity CLI did not return structured output")
                     completed = True
-                    yield {"type": "result", "structured_output": structured_output}
+                    payload: Dict[str, Any] = {
+                        "type": "result",
+                        "structured_output": structured_output,
+                    }
+                    if isinstance(usage, dict) and usage:
+                        payload["usage"] = usage
+                    yield payload
                 else:
                     if not streamed and result.get("response"):
                         yield {"content": [{"type": "text", "text": result["response"]}]}
+                    if isinstance(usage, dict) and usage:
+                        yield {"type": "usage", "usage": usage}
                     completed = True
             except asyncio.TimeoutError as exc:
                 raise RuntimeError("Antigravity CLI timed out") from exc

@@ -55,6 +55,7 @@ class ChatCompletionRequest(BaseModel):
     top_p: Optional[float] = Field(default=1.0, ge=0, le=1)
     n: Optional[int] = Field(default=1, ge=1)
     stream: Optional[bool] = False
+    stream_options: Optional[Dict[str, Any]] = None
     stop: Optional[Union[str, List[str]]] = None
     max_tokens: Optional[int] = None
     presence_penalty: Optional[float] = Field(default=0, ge=-2, le=2)
@@ -163,6 +164,7 @@ class ChatCompletionStreamResponse(BaseModel):
     created: int = Field(default_factory=lambda: int(datetime.now().timestamp()))
     model: str
     choices: List[StreamChoice]
+    usage: Optional[Usage] = None
     system_fingerprint: Optional[str] = None
 
 

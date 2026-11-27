@@ -315,3 +315,35 @@ def test_openai_style_client_keeps_session_from_header_and_sends_only_new_turns(
     assert "other" in calls[2]["prompt"] and "one" not in calls[2]["prompt"]
     assert closed.count("chat-1") == 4  # first turn and the reset, once per worker pool
     main.session_manager.delete_session("chat-1")
+
+
+@pytest.mark.asyncio
+async def test_claude_worker_replaces_default_system_prompt_when_tools_disabled(monkeypatch):
+    commands = []
+
+    class UsageProcess(FakeClaudeProcess):
+        def write(self, data):
+            self.turns.append(json.loads(data))
+            for event in (
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}},
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "usage": {"input_tokens": 50, "cache_read_input_tokens": 20, "output_tokens": 10},
+                },
+            ):
+                self.events.put_nowait((json.dumps(event) + "\n").encode())
+
+    async def start(*args, **kwargs):
+        commands.append(args)
+        return UsageProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    cli = ClaudeCodeCLI(timeout=30000)
+    chunks = [chunk async for chunk in cli.run_completion("hello", model="haiku", external_tools=True)]
+    assert "--system-prompt" in commands[0]
+    assert chunks[-1] == {
+        "type": "usage",
+        "usage": {"input_tokens": 50, "cache_read_input_tokens": 20, "output_tokens": 10},
+    }

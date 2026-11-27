@@ -5,7 +5,7 @@ import logging
 import secrets
 import string
 import anyio
-from typing import Optional, AsyncGenerator, Dict, Any
+from typing import Optional, AsyncGenerator, Dict, Any, List
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request, Depends
@@ -31,7 +31,13 @@ from models import (
 )
 from claude_cli import ClaudeCodeCLI
 from agy_cli import AgyCLI
-from agy_tools import TOOL_RESULT_SCHEMA, build_tool_prompt, parse_tool_result
+from agy_tools import (
+    TOOL_RESULT_SCHEMA,
+    build_incremental_tool_prompt,
+    build_tool_context_key,
+    build_tool_prompt,
+    parse_tool_result,
+)
 from message_adapter import MessageAdapter
 from auth import verify_api_key, security, validate_claude_code_auth, get_claude_code_auth_info
 from parameter_validator import ParameterValidator, CompatibilityReporter
@@ -362,6 +368,51 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     )
 
 
+def _usage_from_chunks(
+    chunks: List[Dict[str, Any]], fallback_prompt: str, fallback_completion: str
+) -> Usage:
+    """Extract real CLI token usage when available, falling back to character estimates."""
+    raw = next(
+        (chunk["usage"] for chunk in reversed(chunks) if isinstance(chunk.get("usage"), dict)),
+        None,
+    )
+    if raw:
+        prompt_tokens = raw.get("prompt_tokens")
+        if prompt_tokens is None and "input_tokens" in raw:
+            prompt_tokens = (
+                (raw.get("input_tokens") or 0)
+                + (raw.get("cache_creation_input_tokens") or 0)
+                + (raw.get("cache_read_input_tokens") or 0)
+            )
+        completion_tokens = raw.get("completion_tokens")
+        if completion_tokens is None:
+            completion_tokens = raw.get("output_tokens")
+        total_tokens = raw.get("total_tokens")
+        if prompt_tokens is not None and completion_tokens is not None:
+            return Usage(
+                prompt_tokens=int(prompt_tokens),
+                completion_tokens=int(completion_tokens),
+                total_tokens=int(
+                    total_tokens if total_tokens is not None else prompt_tokens + completion_tokens
+                ),
+            )
+        if total_tokens is not None:
+            est_completion = MessageAdapter.estimate_tokens(fallback_completion)
+            total = int(total_tokens)
+            return Usage(
+                prompt_tokens=max(0, total - est_completion),
+                completion_tokens=min(total, est_completion),
+                total_tokens=total,
+            )
+    prompt_tokens = MessageAdapter.estimate_tokens(fallback_prompt)
+    completion_tokens = MessageAdapter.estimate_tokens(fallback_completion)
+    return Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+    )
+
+
 async def generate_agy_tool_completion(
     request: ChatCompletionRequest, request_id: str
 ) -> ChatCompletionResponse:
@@ -380,12 +431,14 @@ async def generate_agy_tool_completion(
                 prior_call_names.get(message.tool_call_id),
             )
     conversation, system_prompt = MessageAdapter.messages_to_prompt(all_messages)
-    prompt = build_tool_prompt(conversation, system_prompt, request)
+    prompt = build_tool_prompt(conversation, None, request)
     new_conversation, _ = MessageAdapter.messages_to_prompt(new_messages)
-    incremental_prompt = build_tool_prompt(new_conversation, system_prompt, request)
+    incremental_prompt = build_incremental_tool_prompt(new_conversation, request)
     structured_output = None
+    result_chunks: List[Dict[str, Any]] = []
     async for chunk in cli_for_model(request.model).run_completion(
         prompt=prompt,
+        system_prompt=system_prompt,
         model=request.model,
         effort=request.agy_effort,
         structured_schema=TOOL_RESULT_SCHEMA,
@@ -394,8 +447,9 @@ async def generate_agy_tool_completion(
         stream=False,
         session_id=actual_session_id,
         incremental_prompt=incremental_prompt,
-        context_key=build_tool_prompt("", system_prompt, request),
+        context_key=build_tool_context_key(system_prompt, request),
     ):
+        result_chunks.append(chunk)
         if chunk.get("type") == "result":
             structured_output = chunk.get("structured_output")
     if structured_output is None:
@@ -415,10 +469,9 @@ async def generate_agy_tool_completion(
     )
     if actual_session_id:
         session_manager.add_assistant_response(actual_session_id, assistant_message)
-    completion_tokens = MessageAdapter.estimate_tokens(
-        content or json.dumps(tool_calls)
+    usage = _usage_from_chunks(
+        result_chunks, prompt, content or json.dumps(tool_calls)
     )
-    prompt_tokens = MessageAdapter.estimate_tokens(prompt)
     return ChatCompletionResponse(
         id=request_id,
         model=request.model,
@@ -426,16 +479,12 @@ async def generate_agy_tool_completion(
             index=0, message=assistant_message,
             finish_reason="tool_calls" if tool_calls else "stop",
         )],
-        usage=Usage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
-        ),
+        usage=usage,
     )
 
 
 async def generate_agy_tool_stream(
-    response: ChatCompletionResponse, request_id: str
+    response: ChatCompletionResponse, request_id: str, include_usage: bool = False
 ) -> AsyncGenerator[str, None]:
     """Emit a valid OpenAI tool-call stream after the structured agy result."""
     choice = response.choices[0]
@@ -443,7 +492,7 @@ async def generate_agy_tool_stream(
         id=request_id, model=response.model,
         choices=[StreamChoice(index=0, delta={"role": "assistant"})],
     )
-    yield f"data: {role_chunk.model_dump_json()}\n\n"
+    yield f"data: {role_chunk.model_dump_json(exclude_none=True)}\n\n"
     if choice.message.tool_calls:
         for index, call in enumerate(choice.message.tool_calls):
             chunk = ChatCompletionStreamResponse(
@@ -452,18 +501,23 @@ async def generate_agy_tool_stream(
                     "tool_calls": [{"index": index, **call}]
                 })],
             )
-            yield f"data: {chunk.model_dump_json()}\n\n"
+            yield f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
     else:
         chunk = ChatCompletionStreamResponse(
             id=request_id, model=response.model,
             choices=[StreamChoice(index=0, delta={"content": choice.message.content or ""})],
         )
-        yield f"data: {chunk.model_dump_json()}\n\n"
+        yield f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
     final_chunk = ChatCompletionStreamResponse(
         id=request_id, model=response.model,
         choices=[StreamChoice(index=0, delta={}, finish_reason=choice.finish_reason)],
     )
-    yield f"data: {final_chunk.model_dump_json()}\n\n"
+    yield f"data: {final_chunk.model_dump_json(exclude_none=True)}\n\n"
+    if include_usage and response.usage is not None:
+        usage_chunk = ChatCompletionStreamResponse(
+            id=request_id, model=response.model, choices=[], usage=response.usage
+        )
+        yield f"data: {usage_chunk.model_dump_json(exclude_none=True)}\n\n"
     yield "data: [DONE]\n\n"
 
 
@@ -636,9 +690,10 @@ async def _generate_streaming_response_impl(
             yield f"data: {fallback_chunk.model_dump_json()}\n\n"
         
         # Extract assistant response from all chunks for session storage
-        if actual_session_id and chunks_buffer:
+        assistant_content = None
+        if chunks_buffer:
             assistant_content = backend_cli.parse_claude_message(chunks_buffer)
-            if assistant_content:
+            if actual_session_id and assistant_content:
                 assistant_message = Message(role="assistant", content=assistant_content)
                 session_manager.add_assistant_response(actual_session_id, assistant_message)
         
@@ -652,7 +707,16 @@ async def _generate_streaming_response_impl(
                 finish_reason="stop"
             )]
         )
-        yield f"data: {final_chunk.model_dump_json()}\n\n"
+        yield f"data: {final_chunk.model_dump_json(exclude_none=True)}\n\n"
+        if (request.stream_options or {}).get("include_usage"):
+            usage = _usage_from_chunks(chunks_buffer, prompt, assistant_content or "")
+            usage_chunk = ChatCompletionStreamResponse(
+                id=request_id,
+                model=request.model,
+                choices=[],
+                usage=usage,
+            )
+            yield f"data: {usage_chunk.model_dump_json(exclude_none=True)}\n\n"
         yield "data: [DONE]\n\n"
         
     except Exception as e:
@@ -721,8 +785,9 @@ async def _chat_completions_impl(
         if program_tools:
             tool_response = await generate_agy_tool_completion(request_body, request_id)
             if request_body.stream:
+                include_usage = bool((request_body.stream_options or {}).get("include_usage"))
                 return StreamingResponse(
-                    generate_agy_tool_stream(tool_response, request_id),
+                    generate_agy_tool_stream(tool_response, request_id, include_usage=include_usage),
                     media_type="text/event-stream",
                 )
             return tool_response
@@ -808,10 +873,6 @@ async def _chat_completions_impl(
                 assistant_message = Message(role="assistant", content=assistant_content)
                 session_manager.add_assistant_response(actual_session_id, assistant_message)
             
-            # Estimate tokens (rough approximation)
-            prompt_tokens = MessageAdapter.estimate_tokens(prompt)
-            completion_tokens = MessageAdapter.estimate_tokens(assistant_content)
-            
             # Create response
             response = ChatCompletionResponse(
                 id=request_id,
@@ -821,11 +882,7 @@ async def _chat_completions_impl(
                     message=Message(role="assistant", content=assistant_content),
                     finish_reason="stop"
                 )],
-                usage=Usage(
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    total_tokens=prompt_tokens + completion_tokens
-                )
+                usage=_usage_from_chunks(chunks, prompt, assistant_content),
             )
             
             return response

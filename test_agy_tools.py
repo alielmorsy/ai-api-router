@@ -232,3 +232,97 @@ def test_stream_rejects_unknown_tool_before_sse(monkeypatch):
             "messages": [{"role": "user", "content": "Test"}],
         })
     assert response.status_code == 502
+
+
+def test_reused_tool_session_omits_schemas_and_keeps_worker_across_tool_choice_changes(monkeypatch):
+    import asyncio
+    import main
+    from agy_cli import AgyCLI
+    from session_manager import SessionManager
+    from test_agy_worker import FakeProcess
+
+    processes = []
+
+    class ToolFakeProcess(FakeProcess):
+        def write(self, data):
+            self.turns.append(json.loads(data))
+            output = (
+                {"content": "", "tool_calls": [{"name": "get_number", "arguments": {}}]}
+                if len(self.turns) == 1
+                else {"content": "42", "tool_calls": []}
+            )
+            self.events.put_nowait(json.dumps({
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "structured_output": output,
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 15, "total_tokens": 135},
+                },
+            }).encode() + b"\n")
+
+    async def spawn(*args, **kwargs):
+        process = ToolFakeProcess()
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(main, "session_manager", SessionManager())
+    monkeypatch.setattr(main, "claude_cli", AgyCLI(timeout=30000))
+    monkeypatch.setattr(main.claude_cli, "verify_cli", AsyncMock(return_value=True))
+    monkeypatch.setattr(main.claude_worker_cli, "verify_cli", AsyncMock(return_value=True))
+    with TestClient(main.app) as client:
+        first = client.post("/v1/chat/completions", json={
+            "model": "agy-default",
+            "session_id": "tool-reuse-check",
+            "tools": [TOOL],
+            "tool_choice": "required",
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": "Test get_number."},
+            ],
+        })
+        assert first.status_code == 200, first.text
+        assert first.json()["usage"] == {"prompt_tokens": 120, "completion_tokens": 15, "total_tokens": 135}
+        tool_call = first.json()["choices"][0]["message"]["tool_calls"][0]
+        second = client.post("/v1/chat/completions", json={
+            "model": "agy-default",
+            "session_id": "tool-reuse-check",
+            "tools": [TOOL],
+            "tool_choice": "none",
+            "messages": [{"role": "tool", "tool_call_id": tool_call["id"], "content": "42"}],
+        })
+        assert second.status_code == 200, second.text
+    assert len(processes) == 1
+    assert "Be concise." in processes[0].turns[0]["message"]["content"]
+    assert "Return the test number" in processes[0].turns[0]["message"]["content"]
+    turn_two = processes[0].turns[1]["message"]["content"]
+    assert "Be concise." not in turn_two
+    assert "Return the test number" not in turn_two
+    assert 'tool_choice="none"' in turn_two
+    assert "42" in turn_two
+
+
+def test_stream_options_include_usage_emits_trailing_usage_chunk(monkeypatch):
+    import main
+
+    async def completion(**kwargs):
+        yield {
+            "type": "result",
+            "structured_output": {"content": "hello", "tool_calls": []},
+            "usage": {"prompt_tokens": 55, "completion_tokens": 7, "total_tokens": 62},
+        }
+
+    monkeypatch.setattr(main, "BACKEND", "agy")
+    monkeypatch.setattr(main.claude_cli, "run_completion", completion)
+    with TestClient(main.app) as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "agy-default",
+            "tools": [TOOL],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "messages": [{"role": "user", "content": "Hi"}],
+        })
+    assert response.status_code == 200, response.text
+    events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+    assert events[-1]["choices"] == []
+    assert events[-1]["usage"] == {"prompt_tokens": 55, "completion_tokens": 7, "total_tokens": 62}

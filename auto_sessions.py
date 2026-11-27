@@ -25,11 +25,18 @@ def _canonical(value) -> bytes:
     )
 
 
+def _canonical_message(message: Message) -> dict:
+    data = message.model_dump(exclude_none=True)
+    if data.get("role") == "assistant" and data.get("tool_calls") and data.get("content") == "":
+        data.pop("content", None)
+    return data
+
+
 def _history_hashes(messages: List[Message], settings: str) -> List[str]:
     digest = hashlib.sha256(settings.encode("ascii"))
     hashes = []
     for message in messages:
-        encoded = _canonical(message.model_dump(exclude_none=True))
+        encoded = _canonical(_canonical_message(message))
         digest.update(len(encoded).to_bytes(8, "big"))
         digest.update(encoded)
         hashes.append(digest.hexdigest())

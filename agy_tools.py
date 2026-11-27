@@ -32,6 +32,8 @@ def build_tool_prompt(
 ) -> str:
     tools = [tool.model_dump(exclude_none=True) for tool in request.tools or []]
     choice = request.tool_choice or ("auto" if tools else "none")
+    compact_tools = json.dumps(tools, separators=(",", ":"))
+    compact_choice = json.dumps(choice, separators=(",", ":"))
     instruction = (
         "You are the model in an OpenAI Chat Completions tool exchange. "
         "The tools below belong to the calling program. Do not execute them yourself. "
@@ -40,11 +42,39 @@ def build_tool_prompt(
         "To request a tool, put its name and arguments in tool_calls and leave content empty. "
         "The calling program will execute it and send a tool result in a later request. "
         "If no tool is needed, return an empty tool_calls array and put your answer in content. "
-        f"Tool choice: {json.dumps(choice)}. "
+        f"Tool choice: {compact_choice}. "
         f"Parallel tool calls allowed: {request.parallel_tool_calls}. "
-        f"Available program tools: {json.dumps(tools)}."
+        f"Available program tools: {compact_tools}."
     )
-    return f"{instruction}\n\nSystem instructions: {system_prompt or ''}\n\nConversation:\n{conversation}"
+    if system_prompt:
+        return f"{instruction}\n\nSystem instructions: {system_prompt}\n\nConversation:\n{conversation}"
+    return f"{instruction}\n\nConversation:\n{conversation}"
+
+
+def build_incremental_tool_prompt(
+    conversation: str, request: ChatCompletionRequest
+) -> str:
+    """Build a minimal follow-up turn without repeating tool schemas or system instructions."""
+    tools = request.tools or []
+    choice = request.tool_choice or ("auto" if tools else "none")
+    compact_choice = json.dumps(choice, separators=(",", ":"))
+    parallel = str(request.parallel_tool_calls).lower()
+    return (
+        f"Turn constraints: tool_choice={compact_choice}, parallel_tool_calls={parallel}."
+        f"\n\n{conversation}"
+    )
+
+
+def build_tool_context_key(
+    system_prompt: Optional[str], request: ChatCompletionRequest
+) -> str:
+    """Identity for worker reuse across turns; excludes per-turn tool_choice changes."""
+    tools = [tool.model_dump(exclude_none=True) for tool in request.tools or []]
+    return json.dumps(
+        {"system_prompt": system_prompt or "", "tools": tools},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
 def parse_tool_result(

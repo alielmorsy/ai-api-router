@@ -125,6 +125,9 @@ class ClaudeCodeCLI:
             command.extend(["--effort", effort])
         if system_prompt:
             command.extend(["--system-prompt", system_prompt])
+        elif external_tools or disallowed_tools:
+            # Replace Claude Code's large built-in agent prompt when CLI tools are disabled.
+            command.extend(["--system-prompt", "You are a helpful assistant."])
         if external_tools or disallowed_tools:
             command.extend(["--tools", ""])
         elif allowed_tools:
@@ -168,7 +171,11 @@ class ClaudeCodeCLI:
             streamed_current_assistant = False
             deadline = time.monotonic() + self.timeout + 5
             try:
-                turn = prompt if fresh or session_id is None else incremental_prompt or prompt
+                turn = (
+                    prompt
+                    if fresh or session_id is None or incremental_prompt is None
+                    else incremental_prompt
+                )
                 request = {"type": "user", "message": {"role": "user", "content": turn}}
                 logger.info("claude worker request=%s session=%r action=turn_start", run_id, session_id)
                 process.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
@@ -212,11 +219,20 @@ class ClaudeCodeCLI:
                                     run_id, session_id, event.get("subtype"), event.get("total_cost_usd"))
                         if event.get("is_error") or event.get("subtype") != "success":
                             raise RuntimeError(event.get("result") or event.get("error") or "Claude Code CLI failed")
+                        usage = event.get("usage")
                         if structured_schema is not None:
                             structured_output = event.get("structured_output")
                             if not isinstance(structured_output, dict):
                                 raise RuntimeError("Claude Code CLI did not return structured output")
-                            yield {"type": "result", "structured_output": structured_output}
+                            payload: Dict[str, Any] = {
+                                "type": "result",
+                                "structured_output": structured_output,
+                            }
+                            if isinstance(usage, dict) and usage:
+                                payload["usage"] = usage
+                            yield payload
+                        elif isinstance(usage, dict) and usage:
+                            yield {"type": "usage", "usage": usage}
                         completed = True
                         break
                 if not saw_result:
