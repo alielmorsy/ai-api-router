@@ -377,6 +377,25 @@ def _usage_from_chunks(
         None,
     )
     if raw:
+        extras: Dict[str, Any] = {}
+        raw_prompt_details = raw.get("prompt_tokens_details") if isinstance(raw.get("prompt_tokens_details"), dict) else {}
+        cached = (
+            raw_prompt_details.get("cached_tokens")
+            if raw_prompt_details.get("cached_tokens") is not None
+            else raw.get("cache_read_input_tokens", raw.get("cached_tokens"))
+        )
+        if cached:
+            extras["prompt_tokens_details"] = {"cached_tokens": int(cached)}
+
+        raw_comp_details = raw.get("completion_tokens_details") if isinstance(raw.get("completion_tokens_details"), dict) else {}
+        reasoning = (
+            raw_comp_details.get("reasoning_tokens")
+            if raw_comp_details.get("reasoning_tokens") is not None
+            else raw.get("reasoning_tokens", raw.get("thoughts_token_count"))
+        )
+        if reasoning:
+            extras["completion_tokens_details"] = {"reasoning_tokens": int(reasoning)}
+
         prompt_tokens = raw.get("prompt_tokens")
         if prompt_tokens is None and "input_tokens" in raw:
             prompt_tokens = (
@@ -395,6 +414,7 @@ def _usage_from_chunks(
                 total_tokens=int(
                     total_tokens if total_tokens is not None else prompt_tokens + completion_tokens
                 ),
+                **extras,
             )
         if total_tokens is not None:
             est_completion = MessageAdapter.estimate_tokens(fallback_completion)
@@ -403,6 +423,7 @@ def _usage_from_chunks(
                 prompt_tokens=max(0, total - est_completion),
                 completion_tokens=min(total, est_completion),
                 total_tokens=total,
+                **extras,
             )
     prompt_tokens = MessageAdapter.estimate_tokens(fallback_prompt)
     completion_tokens = MessageAdapter.estimate_tokens(fallback_completion)
