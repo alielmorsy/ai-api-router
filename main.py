@@ -5,6 +5,7 @@ import logging
 import secrets
 import string
 import anyio
+from collections import OrderedDict
 from typing import Optional, AsyncGenerator, Dict, Any, List
 from contextlib import asynccontextmanager
 
@@ -37,6 +38,18 @@ from agy_tools import (
     build_tool_context_key,
     build_tool_prompt,
     parse_tool_result,
+)
+from tool_search import (
+    ToolSearchError,
+    expand_tool_search,
+    resolve_tool_search_mode,
+    validate_tool_search_request,
+)
+from responses_api import (
+    ResponsesRequest,
+    build_responses_payload,
+    responses_to_chat_request,
+    stream_responses_payload,
 )
 from message_adapter import MessageAdapter
 from auth import verify_api_key, security, validate_claude_code_auth, get_claude_code_auth_info
@@ -135,6 +148,18 @@ async def close_cached_session(session_id: str) -> None:
 
 
 auto_sessions = AutomaticSessionCache(session_manager, close_cached_session)
+
+MAX_RESPONSE_SESSIONS = 1024
+_response_sessions: "OrderedDict[str, str]" = OrderedDict()
+
+
+def _record_response_session(response_id: str, session_id: Optional[str]) -> None:
+    if not session_id:
+        return
+    _response_sessions[response_id] = session_id
+    _response_sessions.move_to_end(response_id)
+    while len(_response_sessions) > MAX_RESPONSE_SESSIONS:
+        _response_sessions.popitem(last=False)
 
 
 async def process_session_messages(request: ChatCompletionRequest):
@@ -438,7 +463,18 @@ async def generate_agy_tool_completion(
     request: ChatCompletionRequest, request_id: str
 ) -> ChatCompletionResponse:
     """Ask the model's worker to choose from the caller's functions without running CLI tools."""
+    tool_search_mode = resolve_tool_search_mode(backend_for_model(request.model), request.model)
+    try:
+        validate_tool_search_request(request.tools, request.messages, mode=tool_search_mode)
+    except ToolSearchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     all_messages, actual_session_id, new_messages = await process_session_messages(request)
+    try:
+        expansion = expand_tool_search(request.tools, all_messages, mode=tool_search_mode)
+    except ToolSearchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    expanded_all = expansion.messages
+    expanded_new = expanded_all[len(all_messages) - len(new_messages):]
     prior_call_names = {
         call.get("id"): call.get("function", {}).get("name")
         for message in all_messages
@@ -451,10 +487,14 @@ async def generate_agy_tool_completion(
                 request_id, message.tool_call_id,
                 prior_call_names.get(message.tool_call_id),
             )
-    conversation, system_prompt = MessageAdapter.messages_to_prompt(all_messages)
-    prompt = build_tool_prompt(conversation, None, request)
-    new_conversation, _ = MessageAdapter.messages_to_prompt(new_messages)
-    incremental_prompt = build_incremental_tool_prompt(new_conversation, request)
+    conversation, system_prompt = MessageAdapter.messages_to_prompt(expanded_all)
+    prompt = build_tool_prompt(
+        conversation, None, request, visible_tools=expansion.initial_tools
+    )
+    new_conversation, _ = MessageAdapter.messages_to_prompt(expanded_new)
+    incremental_prompt = build_incremental_tool_prompt(
+        new_conversation, request, visible_tools=expansion.initial_tools
+    )
     structured_output = None
     result_chunks: List[Dict[str, Any]] = []
     async for chunk in cli_for_model(request.model).run_completion(
@@ -468,7 +508,9 @@ async def generate_agy_tool_completion(
         stream=False,
         session_id=actual_session_id,
         incremental_prompt=incremental_prompt,
-        context_key=build_tool_context_key(system_prompt, request),
+        context_key=build_tool_context_key(
+            system_prompt, request, visible_tools=expansion.initial_tools
+        ),
     ):
         result_chunks.append(chunk)
         if chunk.get("type") == "result":
@@ -476,7 +518,9 @@ async def generate_agy_tool_completion(
     if structured_output is None:
         raise HTTPException(status_code=502, detail="Worker returned no structured tool response")
     try:
-        content, tool_calls = parse_tool_result(structured_output, request)
+        content, tool_calls = parse_tool_result(
+            structured_output, request, allowed_tools=expansion.loaded_tools
+        )
     except ValueError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     for call in tool_calls:
@@ -492,6 +536,20 @@ async def generate_agy_tool_completion(
         session_manager.add_assistant_response(actual_session_id, assistant_message)
     usage = _usage_from_chunks(
         result_chunks, prompt, content or json.dumps(tool_calls)
+    )
+    cached_tokens = (
+        (getattr(usage, "prompt_tokens_details", None) or {}).get("cached_tokens", 0)
+    )
+    logger.info(
+        "program tool usage request=%s session=%r prompt_tokens=%d cached_tokens=%d "
+        "completion_tokens=%d tool_search=%s loaded_tools=%d",
+        request_id,
+        actual_session_id,
+        usage.prompt_tokens,
+        cached_tokens,
+        usage.completion_tokens,
+        expansion.active,
+        len(expansion.loaded_tools or []),
     )
     return ChatCompletionResponse(
         id=request_id,
@@ -925,10 +983,18 @@ async def chat_completions(
     request_body.session_id = (
         request_body.session_id or request.headers.get("x-session-id") or request_body.prompt_cache_key
     )
+    await verify_api_key(request, credentials)
+    tool_search_mode = resolve_tool_search_mode(
+        backend_for_model(request_body.model), request_body.model
+    )
+    try:
+        validate_tool_search_request(
+            request_body.tools, request_body.messages, mode=tool_search_mode
+        )
+    except ToolSearchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     automatic_id = None
     if request_body.session_id is None:
-        # Authenticate before allocating processes or looking up conversations.
-        await verify_api_key(request, credentials)
         automatic_id = await auto_sessions.reserve(
             request_body, ParameterValidator.extract_claude_headers(dict(request.headers))
         )
@@ -947,6 +1013,73 @@ async def chat_completions(
         if automatic_id and not handed_to_stream:
             with anyio.CancelScope(shield=True):
                 await auto_sessions.finish(automatic_id, success)
+
+
+@app.post("/v1/responses")
+async def create_response(
+    request_body: ResponsesRequest,
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+):
+    """OpenAI Responses API endpoint backed by the wrapper's persistent CLI workers."""
+    await verify_api_key(request, credentials)
+
+    session_id: Optional[str] = None
+    if request_body.previous_response_id:
+        session_id = _response_sessions.get(request_body.previous_response_id)
+        if session_id is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown previous_response_id: {request_body.previous_response_id}",
+            )
+    else:
+        session_id = request.headers.get("x-session-id") or request_body.prompt_cache_key
+
+    try:
+        chat_request, has_native_tool_search = responses_to_chat_request(
+            request_body, session_id=session_id
+        )
+    except (ToolSearchError, ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    tool_search_mode = resolve_tool_search_mode(
+        backend_for_model(chat_request.model), chat_request.model
+    )
+    try:
+        validate_tool_search_request(
+            chat_request.tools, chat_request.messages, mode=tool_search_mode
+        )
+    except ToolSearchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Run the underlying completion non-streaming so we can format the Responses object
+    # and emit standard Responses SSE events cleanly when stream=True.
+    want_stream = bool(request_body.stream)
+    chat_request.stream = False
+
+    if chat_request.session_id is None:
+        chat_request.session_id = f"resp-sess-{os.urandom(8).hex()}"
+
+    response_id = f"resp_{os.urandom(12).hex()}"
+    async with session_manager.request_lock(chat_request.session_id):
+        chat_response = await _chat_completions_impl(chat_request, request, credentials)
+    payload = build_responses_payload(
+        response_id=response_id,
+        req=request_body,
+        chat_response=chat_response,
+        has_native_tool_search=has_native_tool_search,
+    )
+    _record_response_session(response_id, chat_request.session_id)
+    if want_stream:
+        return StreamingResponse(
+            stream_responses_payload(payload),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+            },
+        )
+    return payload
 
 
 @app.get("/v1/models")

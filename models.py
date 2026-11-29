@@ -14,6 +14,19 @@ class Message(BaseModel):
     name: Optional[str] = None
     tool_call_id: Optional[str] = None
     tool_calls: Optional[List[Dict[str, Any]]] = None
+    raw_content_parts: Optional[List[Any]] = Field(default=None, exclude=True)
+
+    @model_validator(mode='before')
+    @classmethod
+    def capture_raw_content_parts(cls, data: Any) -> Any:
+        """Preserve structured content arrays (e.g. tool_reference parts) before flattening."""
+        if isinstance(data, dict):
+            data = dict(data)
+            data.pop("raw_content_parts", None)
+            content = data.get("content")
+            if isinstance(content, list):
+                data["raw_content_parts"] = list(content)
+        return data
 
     @field_validator('content', mode='before')
     @classmethod
@@ -41,6 +54,7 @@ class FunctionDefinition(BaseModel):
 class ToolDefinition(BaseModel):
     type: Literal["function"]
     function: FunctionDefinition
+    defer_loading: Any = None
 
 
 class ChatCompletionRequest(BaseModel):

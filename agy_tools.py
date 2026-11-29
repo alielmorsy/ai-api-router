@@ -4,7 +4,7 @@ import json
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from models import ChatCompletionRequest
+from models import ChatCompletionRequest, ToolDefinition
 
 
 TOOL_RESULT_SCHEMA: Dict[str, Any] = {
@@ -28,9 +28,16 @@ TOOL_RESULT_SCHEMA: Dict[str, Any] = {
 
 
 def build_tool_prompt(
-    conversation: str, system_prompt: Optional[str], request: ChatCompletionRequest
+    conversation: str,
+    system_prompt: Optional[str],
+    request: ChatCompletionRequest,
+    visible_tools: Optional[List[ToolDefinition]] = None,
 ) -> str:
-    tools = [tool.model_dump(exclude_none=True) for tool in request.tools or []]
+    effective_tools = request.tools if visible_tools is None else visible_tools
+    tools = [
+        tool.model_dump(exclude_none=True, exclude={"defer_loading"})
+        for tool in effective_tools or []
+    ]
     choice = request.tool_choice or ("auto" if tools else "none")
     compact_tools = json.dumps(tools, separators=(",", ":"))
     compact_choice = json.dumps(choice, separators=(",", ":"))
@@ -52,10 +59,13 @@ def build_tool_prompt(
 
 
 def build_incremental_tool_prompt(
-    conversation: str, request: ChatCompletionRequest
+    conversation: str,
+    request: ChatCompletionRequest,
+    visible_tools: Optional[List[ToolDefinition]] = None,
 ) -> str:
     """Build a minimal follow-up turn without repeating tool schemas or system instructions."""
-    tools = request.tools or []
+    effective_tools = request.tools if visible_tools is None else visible_tools
+    tools = effective_tools or []
     choice = request.tool_choice or ("auto" if tools else "none")
     compact_choice = json.dumps(choice, separators=(",", ":"))
     parallel = str(request.parallel_tool_calls).lower()
@@ -66,10 +76,16 @@ def build_incremental_tool_prompt(
 
 
 def build_tool_context_key(
-    system_prompt: Optional[str], request: ChatCompletionRequest
+    system_prompt: Optional[str],
+    request: ChatCompletionRequest,
+    visible_tools: Optional[List[ToolDefinition]] = None,
 ) -> str:
     """Identity for worker reuse across turns; excludes per-turn tool_choice changes."""
-    tools = [tool.model_dump(exclude_none=True) for tool in request.tools or []]
+    effective_tools = request.tools if visible_tools is None else visible_tools
+    tools = [
+        tool.model_dump(exclude_none=True, exclude={"defer_loading"})
+        for tool in effective_tools or []
+    ]
     return json.dumps(
         {"system_prompt": system_prompt or "", "tools": tools},
         sort_keys=True,
@@ -78,7 +94,9 @@ def build_tool_context_key(
 
 
 def parse_tool_result(
-    output: Dict[str, Any], request: ChatCompletionRequest
+    output: Dict[str, Any],
+    request: ChatCompletionRequest,
+    allowed_tools: Optional[List[ToolDefinition]] = None,
 ) -> Tuple[Optional[str], List[Dict[str, Any]]]:
     raw_calls = output.get("tool_calls")
     content = output.get("content")
@@ -99,7 +117,8 @@ def parse_tool_result(
             content = nested["content"]
             raw_calls = nested["tool_calls"]
 
-    allowed = {tool.function.name for tool in request.tools or []}
+    effective_tools = request.tools if allowed_tools is None else allowed_tools
+    allowed = {tool.function.name for tool in effective_tools or []}
     choice = request.tool_choice or ("auto" if allowed else "none")
     if choice == "none" and raw_calls:
         raise ValueError("Antigravity returned tool calls when tool_choice is none")

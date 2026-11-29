@@ -117,6 +117,74 @@ print(final.choices[0].message.content)
 
 `tool_choice` supports `auto`, `none`, `required` and a named function. Arguments come back as a JSON string, so validate them before executing. Works with both workers (`opus`/`sonnet`/`haiku` go to Claude Code via `--json-schema`, everything else to `agy`). Streaming works, but chunks are sent after the worker finishes, because structured output only arrives in the final `result` event. Plain text requests stream `text_delta` fragments live.
 
+### Tool search (deferred tools)
+
+Send your full `tools` array on every request and mark deferred tools with `"defer_loading": true` beside `"type"` (not inside `"function"`). At least one tool must remain non-deferred (typically a client-side `tool_search` tool).
+
+```json
+{"type": "function", "defer_loading": true,
+ "function": {"name": "sa_size", "description": "Measure surface area", "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}}
+```
+
+When the model calls your search tool, return a `role: "tool"` message whose `content` is an array of `tool_reference` parts:
+
+```json
+{"role": "tool", "tool_call_id": "call_1",
+ "content": [{"type": "tool_reference", "tool_name": "sa_size"}]}
+```
+
+- Every referenced `tool_name` must name a tool in the request's `tools` array with `"defer_loading": true`.
+- Once referenced, a tool stays loaded for the rest of the conversation and can be called directly by its own name in normal `tool_calls` (streaming and non-streaming).
+- Unreferenced deferred tools are never shown to the model and are rejected like any unknown tool call.
+- Requests without `defer_loading` or `tool_reference` pass through byte-for-byte unchanged.
+
+#### Per-upstream behavior
+
+| Upstream / backend | Models | Mode | How it works |
+|---|---|---|---|
+| `agy` (`AgyCLI`) | `agy-default`, all `agy` slugs | Emulated (`emulate_inline`) | Initial prompt embeds only non-deferred tools; `context_key` stays fixed so the persistent CLI worker and its prompt cache survive across turns. Each `tool_reference` result is rewritten to a plain string containing `<function>{json}</function>` definitions. |
+| `claude` (`ClaudeCodeCLI`) | `opus`, `sonnet`, `haiku` | Emulated (`emulate_inline`) | Same persistent CLI worker (`--json-schema`) emulation as `agy`; keeps the worker alive across turns so Anthropic prompt caching hits on the system/tools prefix. |
+| Disabled (`TOOL_SEARCH_ENABLED=false`) or unknown backend | Any | Unsupported | Returns HTTP `400` with a message containing `defer_loading`. |
+
+#### Validation and fallback contract
+
+Clients that support fallback on HTTP `400` or `422` can resend all tools without `defer_loading` when they receive a `400` containing `defer_loading`:
+
+- `TOOL_SEARCH_ENABLED=false` (or unsupported upstream) → `400` containing `defer_loading`.
+- Non-boolean `defer_loading`, all tools deferred, unknown/non-deferred `tool_reference` target, or `tool_reference` outside `role: "tool"` → `400`.
+
+#### Example (`curl`)
+
+```bash
+# Turn 1: only tool_search is shown to the model
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "X-Session-ID: cad-session-1" \
+  -d '{
+    "model": "agy-default",
+    "tools": [
+      {"type": "function", "function": {"name": "tool_search", "description": "Search tools", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}},
+      {"type": "function", "defer_loading": true, "function": {"name": "sa_size", "description": "Measure surface area", "parameters": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}}}
+    ],
+    "messages": [{"role": "user", "content": "Measure part-7."}]
+  }'
+
+# Turn 2: expand sa_size via tool_reference (reuses the same worker)
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "X-Session-ID: cad-session-1" \
+  -d '{
+    "model": "agy-default",
+    "tools": [
+      {"type": "function", "function": {"name": "tool_search", "description": "Search tools", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}},
+      {"type": "function", "defer_loading": true, "function": {"name": "sa_size", "description": "Measure surface area", "parameters": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}}}
+    ],
+    "messages": [
+      {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "tool_reference", "tool_name": "sa_size"}]}
+    ]
+  }'
+```
+
 ## Configuration
 
 Set in `.env` or the environment:
@@ -131,12 +199,14 @@ Set in `.env` or the environment:
 | `PORT` | `8000` | Port for `python main.py` |
 | `CORS_ORIGINS` | `["*"]` | Allowed origins |
 | `DEBUG_MODE`, `VERBOSE` | `false` | Extra logging |
+| `TOOL_SEARCH_ENABLED` | `true` | Enable deferred tool loading (`defer_loading` / `tool_reference`); set `false` to return HTTP 400 fallback |
 
 If `AGY_CWD` points at another workspace, copy `.agents/agents/openai-api.md` (or set `AGY_API_AGENT`) and `.agents/hooks.json` + `.agents/agy_hook_logger.py` into that workspace's `.agents/` directory so the tool lockdown and hook logging still apply. Every `agy` run uses `--sandbox`, `--dangerously-skip-permissions` and an `always-proceed` artifact review setting so headless runs never wait on prompts.
 
 ## Endpoints
 
 - `POST /v1/chat/completions`
+- `POST /v1/responses` — OpenAI Responses API (streaming & non-streaming, `previous_response_id`, `function_call`/`function_call_output`, and client-side `tool_search` with `defer_loading`, `tool_search_call`, and `tool_search_output`)
 - `GET /v1/models`
 - `GET /v1/auth/status`, `GET /health`
 - `GET|DELETE /v1/sessions[/{id}]`, `GET /v1/sessions/stats`
@@ -151,7 +221,7 @@ If `AGY_CWD` points at another workspace, copy `.agents/agents/openai-api.md` (o
 ## Tests
 
 ```powershell
-uv run pytest test_agy_backend.py test_agy_tools.py test_agy_worker.py test_agy_hook_logging.py test_claude_worker.py
+uv run pytest test_agy_backend.py test_agy_tools.py test_agy_worker.py test_agy_hook_logging.py test_claude_worker.py test_tool_search.py test_responses_api.py
 ```
 
 `test_endpoints.py` and `test_basic.py` expect a running server.
