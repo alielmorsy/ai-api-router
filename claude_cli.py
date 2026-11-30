@@ -129,7 +129,8 @@ class ClaudeCodeCLI:
             # Replace Claude Code's large built-in agent prompt when CLI tools are disabled.
             command.extend(["--system-prompt", "You are a helpful assistant."])
         if external_tools or disallowed_tools:
-            command.extend(["--tools", ""])
+            # --tools "" only drops built-ins; strict MCP config stops user/plugin MCP schemas bloating every call.
+            command.extend(["--tools", "", "--strict-mcp-config"])
         elif allowed_tools:
             command.extend(["--allowedTools", ",".join(allowed_tools)])
         if structured_schema is not None:
