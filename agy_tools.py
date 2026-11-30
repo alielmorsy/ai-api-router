@@ -27,6 +27,19 @@ TOOL_RESULT_SCHEMA: Dict[str, Any] = {
 }
 
 
+TOOL_SYSTEM_PREAMBLE = (
+    "You serve a calling program's tool exchange and have no tools of your own. Every tool named anywhere "
+    "(the program tool list, the instructions below, <function> blocks in tool results) belongs to the calling "
+    "program: never call one natively. To use one, answer with tool_calls [{name, arguments}] and empty content; "
+    "the program runs it and sends the result back."
+)
+
+
+def tool_system_prompt(system_prompt: Optional[str]) -> str:
+    """The client's system prompt led by the exchange rules, which it would otherwise override."""
+    return f"{TOOL_SYSTEM_PREAMBLE}\n\n{system_prompt}" if system_prompt else TOOL_SYSTEM_PREAMBLE
+
+
 def build_tool_prompt(
     conversation: str,
     system_prompt: Optional[str],

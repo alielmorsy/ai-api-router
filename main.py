@@ -38,6 +38,7 @@ from agy_tools import (
     build_tool_context_key,
     build_tool_prompt,
     parse_tool_result,
+    tool_system_prompt,
 )
 from tool_search import (
     ToolSearchError,
@@ -496,10 +497,11 @@ async def generate_agy_tool_completion(
         new_conversation, request, visible_tools=expansion.initial_tools
     )
     structured_output = None
+    native_calls: List[Dict[str, Any]] = []
     result_chunks: List[Dict[str, Any]] = []
     async for chunk in cli_for_model(request.model).run_completion(
         prompt=prompt,
-        system_prompt=system_prompt,
+        system_prompt=tool_system_prompt(system_prompt),
         model=request.model,
         effort=request.agy_effort,
         structured_schema=TOOL_RESULT_SCHEMA,
@@ -515,8 +517,17 @@ async def generate_agy_tool_completion(
         result_chunks.append(chunk)
         if chunk.get("type") == "result":
             structured_output = chunk.get("structured_output")
+            native_calls = chunk.get("native_tool_calls") or []
     if structured_output is None:
         raise HTTPException(status_code=502, detail="Worker returned no structured tool response")
+    offered = {tool.function.name for tool in expansion.loaded_tools or []}
+    if (native_calls and not structured_output.get("tool_calls")
+            and all(call["name"] in offered for call in native_calls)):
+        # The model called program tools natively; the CLI rejected them, but they are what it asked for.
+        logger.info("program tool native call rescued request=%s names=%s",
+                    request_id, [call["name"] for call in native_calls])
+        structured_output = {"content": "", "tool_calls": native_calls if request.parallel_tool_calls
+                             else native_calls[:1]}
     try:
         content, tool_calls = parse_tool_result(
             structured_output, request, allowed_tools=expansion.loaded_tools

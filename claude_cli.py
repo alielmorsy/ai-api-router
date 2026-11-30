@@ -170,6 +170,7 @@ class ClaudeCodeCLI:
             completed = False
             saw_result = False
             streamed_current_assistant = False
+            native_calls: List[Dict[str, Any]] = []  # first native tool_use batch (the CLI rejects them all)
             deadline = time.monotonic() + self.timeout + 5
             try:
                 turn = (
@@ -197,6 +198,13 @@ class ClaudeCodeCLI:
                         raise RuntimeError("Claude Code CLI returned invalid JSON") from exc
                     event_type = event.get("type")
                     if structured_schema is not None and event_type in ("stream_event", "assistant"):
+                        if event_type == "assistant" and not native_calls:
+                            native_calls = [
+                                {"name": block.get("name"), "arguments": block.get("input") or {}}
+                                for block in event.get("message", {}).get("content", [])
+                                if isinstance(block, dict) and block.get("type") == "tool_use"
+                                and block.get("name") != "StructuredOutput"
+                            ]
                         continue
                     if event_type == "stream_event":
                         inner = event.get("event") or {}
@@ -231,6 +239,8 @@ class ClaudeCodeCLI:
                             }
                             if isinstance(usage, dict) and usage:
                                 payload["usage"] = usage
+                            if native_calls:
+                                payload["native_tool_calls"] = native_calls
                             yield payload
                         elif isinstance(usage, dict) and usage:
                             yield {"type": "usage", "usage": usage}
@@ -246,9 +256,11 @@ class ClaudeCodeCLI:
                 raise RuntimeError("Claude Code CLI timed out") from exc
             finally:
                 worker.last_used = time.monotonic()
-                if session_id is None or not completed:
-                    await _stop_worker(worker, run_id,
-                                       reason="request_end" if completed else "incomplete")
+                if session_id is None or not completed or native_calls:
+                    # After a native call the worker's history holds the CLI's rejection, not the program's
+                    # result: a fresh worker rebuilt from the conversation keeps both sides in agreement.
+                    await _stop_worker(worker, run_id, reason="native_tool_call" if native_calls and completed
+                                       else "request_end" if completed else "incomplete")
 
     @staticmethod
     def parse_claude_message(messages: List[Dict[str, Any]]) -> Optional[str]:

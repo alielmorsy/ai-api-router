@@ -216,6 +216,44 @@ def test_api_does_not_expose_nested_tool_envelope(monkeypatch):
     assert response.json()["choices"][0]["message"]["content"] == inner["content"]
 
 
+def test_native_program_tool_call_is_rescued(monkeypatch):
+    import main
+
+    async def completion(**kwargs):
+        from agy_tools import TOOL_SYSTEM_PREAMBLE
+        assert kwargs["system_prompt"].startswith(TOOL_SYSTEM_PREAMBLE)
+        yield {"type": "result", "structured_output": {"content": "No such tool available", "tool_calls": []},
+               "native_tool_calls": [{"name": "get_number", "arguments": {}}]}
+
+    monkeypatch.setattr(main, "BACKEND", "agy")
+    monkeypatch.setattr(main.claude_cli, "run_completion", completion)
+    with TestClient(main.app) as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "agy-default", "tools": [TOOL],
+            "messages": [{"role": "user", "content": "Get the number."}],
+        })
+    assert response.status_code == 200, response.text
+    message = response.json()["choices"][0]["message"]
+    assert [call["function"]["name"] for call in message["tool_calls"]] == ["get_number"]
+
+
+def test_native_call_to_unoffered_tool_is_not_rescued(monkeypatch):
+    import main
+
+    async def completion(**kwargs):
+        yield {"type": "result", "structured_output": {"content": "answer", "tool_calls": []},
+               "native_tool_calls": [{"name": "Bash", "arguments": {}}]}
+
+    monkeypatch.setattr(main, "BACKEND", "agy")
+    monkeypatch.setattr(main.claude_cli, "run_completion", completion)
+    with TestClient(main.app) as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "agy-default", "tools": [TOOL],
+            "messages": [{"role": "user", "content": "Hi"}],
+        })
+    assert response.json()["choices"][0]["message"]["content"] == "answer"
+
+
 def test_stream_rejects_unknown_tool_before_sse(monkeypatch):
     import main
 

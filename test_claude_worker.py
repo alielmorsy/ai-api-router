@@ -250,6 +250,42 @@ async def test_claude_worker_returns_structured_output_without_builtin_tools(mon
     assert json.loads(commands[0][commands[0].index("--json-schema") + 1]) == {"type": "object"}
 
 
+@pytest.mark.asyncio
+async def test_native_tool_call_is_reported_and_worker_restarts(monkeypatch):
+    processes = []
+
+    class NativeCallProcess(FakeClaudeProcess):
+        def write(self, data):
+            self.turns.append(json.loads(data))
+            for event in (
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": "sa_size", "input": {"lut": "a.lut"}}]}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": "StructuredOutput", "input": {}}]}},
+                {"type": "result", "subtype": "success", "is_error": False,
+                 "structured_output": {"content": "No such tool", "tool_calls": []}},
+            ):
+                self.events.put_nowait((json.dumps(event) + "\n").encode())
+
+    async def start(*args, **kwargs):
+        processes.append(NativeCallProcess())
+        return processes[-1]
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    cli = ClaudeCodeCLI(timeout=30000)
+    try:
+        for _ in range(2):
+            chunks = [chunk async for chunk in cli.run_completion(
+                "prompt", session_id="s", incremental_prompt="next", structured_schema={"type": "object"},
+                external_tools=True,
+            )]
+        assert chunks[-1]["native_tool_calls"] == [{"name": "sa_size", "arguments": {"lut": "a.lut"}}]
+        # the worker that saw its native call rejected is not reused: the second turn starts fresh, full prompt
+        assert len(processes) == 2 and processes[1].turns[0]["message"]["content"] == "prompt"
+    finally:
+        await cli.shutdown()
+
+
 def test_claude_alias_handles_program_tool_calls(monkeypatch):
     import main
 

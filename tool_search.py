@@ -208,7 +208,7 @@ def expand_tool_search(
         if mode == "emulate_inline":
             lines.append(
                 f"Loaded tools: {', '.join(all_ref_names)}. "
-                "You may now call them directly by name."
+                "Request them through tool_calls like the other program tools."
             )
             for tool in newly_loaded:
                 serialized = json.dumps(
